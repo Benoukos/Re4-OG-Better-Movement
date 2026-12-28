@@ -26,9 +26,14 @@ add_library(RE4BetterMovement MODULE src/aim_walk.cpp)
 configure_movement_module(RE4BetterMovement)
 set_target_properties(RE4BetterMovement PROPERTIES PREFIX "" SUFFIX ".dll" OUTPUT_NAME "re4bettermovement")
 
-# Proxy the six dinput8 exports to COOP's original DLL and start the movement
-# plugin from the proxy. This avoids relying on COOP to discover arbitrary ASI files.
-add_library(RE4BetterMovementDInput8 SHARED src/dinput8_proxy.cpp src/dinput8_proxy.def)
+# dinput8 proxy/loader: forwards DirectInput8 exports to the real/chain dinput8
+# (system or another mod like RE4 Co-op) and loads the movement plugin.
+if(MSVC)
+  set(DINPUT8_DEF src/dinput8_proxy_msvc.def)
+else()
+  set(DINPUT8_DEF src/dinput8_proxy.def)
+endif()
+add_library(RE4BetterMovementDInput8 SHARED src/dinput8_proxy.cpp ${DINPUT8_DEF})
 target_compile_features(RE4BetterMovementDInput8 PRIVATE cxx_std_17)
 target_compile_definitions(RE4BetterMovementDInput8 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)

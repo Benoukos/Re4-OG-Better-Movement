@@ -9,7 +9,7 @@ if (Test-Path -LiteralPath $proxy) {
   $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
   Move-Item -LiteralPath $proxy -Destination "$proxy.removed-$stamp.bak"
 }
-foreach ($name in 're4bettermovement.dll', 'RE4OGAimWalk.asi', 're4bettermovement.asi') {
+foreach ($name in 're4bettermovement.dll', 'RE4OGAimWalk.asi', 're4bettermovement.asi', 're4bettermovement-loader.log', 'RE4OGAimWalk.log') {
   $path = Join-Path $GameBin32 $name
   if (Test-Path -LiteralPath $path) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'

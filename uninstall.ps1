@@ -16,7 +16,9 @@ foreach ($line in Get-Content -LiteralPath $list) {
   if ($hash -eq $parts[1]) { Remove-Item -LiteralPath $target }
   else { Write-Output "Kept changed file: $target" }
 }
-$log = Join-Path $GameBin32 'RE4OGAimWalk.log'
-if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+foreach ($name in 'RE4OGAimWalk.log', 're4bettermovement-loader.log') {
+  $log = Join-Path $GameBin32 $name
+  if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+}
 Remove-Item -LiteralPath $list
 if (-not (Get-ChildItem -LiteralPath $state -Force)) { Remove-Item -LiteralPath $state }

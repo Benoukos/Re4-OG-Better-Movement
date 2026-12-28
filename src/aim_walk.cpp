@@ -14,28 +14,35 @@
 namespace {
 constexpr uintptr_t kImageBase = 0x00400000;
 constexpr uint32_t kExpectedTimestamp = 0x5A6192E5;
-constexpr uintptr_t kDispatchVa = 0x007632E0;   // cdecl: player routine dispatcher
-constexpr uintptr_t kLookAtVa = 0x0059E660;     // cdecl: build view matrix from eye and target
-constexpr uintptr_t kCameraVa = 0x00C702D0;     // camera object, mode +0x34, view block +0x60
-constexpr uintptr_t kPlayerPtrVa = 0x00C57054;  // cPlayer*
-constexpr uintptr_t kKeyOnVa = 0x00C62F08;      // uint64 Key_btn_on (logical held actions)
-constexpr uintptr_t kKeyTrgVa = 0x00C62F10;     // uint64 Key_btn_trg
-constexpr uintptr_t kGlobalPtrVa = 0x00C06F3C;  // GLOBAL_WK*
+constexpr uintptr_t kDispatchVa = 0x007632E0;    // cdecl: player routine dispatcher
+constexpr uintptr_t kCamUpdateVa = 0x006F6EF0;   // thiscall(ecx=mgr=0xC702D0, ret): CameraManager::Update
+constexpr uintptr_t kLookAtVa = 0x0059E660;      // cdecl(viewBlock): builds view matrix from eye/target/roll
+constexpr uintptr_t kPlayerPtrVa = 0x00C57054;   // cPlayer* (Leon)
+constexpr uintptr_t kKeyOnVa = 0x00C62F08;       // uint64 Key_btn_on (logical held actions)
+constexpr uintptr_t kKeyTrgVa = 0x00C62F10;      // uint64 Key_btn_trg
+constexpr uintptr_t kGlobalPtrVa = 0x00C06F3C;   // GLOBAL_WK*
+constexpr uintptr_t kCamOverrideVa = 0x00C70520; // scripted camera view override ptr (consumed by 0x59F410)
+constexpr uintptr_t kInputManagerPtrVa = 0x0122286C; // input manager* -> [0] = mouseObj (0x6A6D10 poll writes lX/lY floats)
+constexpr uintptr_t kOptionsPtrVa = 0x00C06F40;  // options ptr; [*ptr] & 0x80000000 = invert Y
 constexpr uint64_t kUp = 0x1, kDown = 0x2, kRight = 0x4, kLeft = 0x8;
 constexpr uint64_t kAim = 0x10;
 constexpr uint64_t kKnife = 0x1000000000000ull;
 constexpr uint64_t kDirections = kUp | kDown | kRight | kLeft;
 constexpr int kSettingsToggleMessage = WM_APP + 71;
-constexpr int kAimSpeedId = 101, kSensitivityId = 102, kPitchLimitId = 103;
+constexpr int kAimSpeedId = 101, kSensitivityId = 102;
 constexpr int kCameraCheckId = 201, kTpsMoveCheckId = 202, kAimWalkCheckId = 203;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDefaultAimSpeed = 1800.0f;
 constexpr float kTpsTurnRate = 540.0f;  // degrees per second
+// Linear free camera: Sensitivity=2 -> 0.05 deg per raw DirectInput count (no accel, no curve, no clamp).
+constexpr float kFreeDegPerCountAtSens1 = 0.025f;
 
 using DispatchFn = void(__cdecl*)(uint8_t* player);
-using LookAtFn = void(__cdecl*)(float* viewBlock);
+using CamUpdateFn = void(__fastcall*)(void* mgr);
+using LookAtFn = void(__cdecl*)(uint8_t* viewBlock);
 DispatchFn g_dispatchOriginal = nullptr;
-LookAtFn g_lookAtOriginal = nullptr;
+CamUpdateFn g_camUpdateOriginal = nullptr;
+LookAtFn g_lookAt = nullptr;
 uintptr_t g_moduleBase = 0;
 HMODULE g_self = nullptr;
 std::atomic<HWND> g_settingsWindow{nullptr};
@@ -49,22 +56,11 @@ std::atomic<bool> g_tpsMovementEnabled{true};
 std::atomic<bool> g_aimWalkEnabled{true};
 std::atomic<float> g_viewYaw{0.0f};
 std::atomic<bool> g_haveViewYaw{false};
-std::atomic<float> g_lastOrbitYaw{0.0f};
-std::atomic<bool> g_haveLastOrbitYaw{false};
-volatile LONG g_mouseDx = 0, g_mouseDy = 0;
-volatile LONG g_skipNativeAimAccel = 0;
-volatile uint8_t* g_mouseAimMode = nullptr;
-volatile LONG g_loggedAimAccelBypass = 0;
-float g_cameraYaw = 0.0f, g_pitchOffset = 0.0f;
-bool g_haveCameraYaw = false;
 float g_velocityForward = 0.0f, g_velocitySide = 0.0f;
-bool g_previousAimAction = false;
-float g_aimTurnTargetYaw = 0.0f;
-bool g_pendingAimYawSnap = false;
-HHOOK g_mouseHook = nullptr;
-LONG g_lastMouseX = 0, g_lastMouseY = 0;
-bool g_haveMousePoint = false;
 int g_cursorShowAdjustments = 0;
+float g_camYaw = 0.0f, g_camPitch = 0.0f, g_pivotHeightOffset = 1550.0f;
+bool g_freeCamInit = false;
+uint32_t g_lastCamFrame = 0;
 
 uintptr_t AtVa(uintptr_t va) { return g_moduleBase + (va - kImageBase); }
 float WrapAngle(float a) {
@@ -127,7 +123,7 @@ void LoadSettings() {
   const int pitchLimit = GetPrivateProfileIntW(L"Camera", L"PitchLimit", 45, path);
   g_aimSpeed.store(static_cast<float>(std::clamp(speed, 300, 3000)));
   g_mouseSensitivity.store(std::clamp(sensitivity, 1, 20));
-  g_pitchLimitDegrees.store(std::clamp(pitchLimit, 5, 45));
+  g_pitchLimitDegrees.store(std::clamp(pitchLimit, 5, 80));
   g_cameraEnabled.store(GetPrivateProfileIntW(L"Camera", L"Enabled", 1, path) != 0);
   g_tpsMovementEnabled.store(GetPrivateProfileIntW(L"Movement", L"TpsMovement", 1, path) != 0);
   g_aimWalkEnabled.store(GetPrivateProfileIntW(L"Movement", L"AimWalk", 1, path) != 0);
@@ -171,172 +167,6 @@ bool GameIsForeground() {
   return pid == GetCurrentProcessId();
 }
 
-bool NativeAimActive() {
-  auto slot = reinterpret_cast<uint8_t* volatile*>(AtVa(kPlayerPtrVa));
-  uint8_t* player = slot ? *slot : nullptr;
-  return player && player[0xFC] == 0 &&
-         (player[0xFD] == 6 || player[0xFD] == 11);
-}
-
-uintptr_t FindImagePattern(const uint8_t* pattern, const char* mask, size_t length, size_t startOffset = 0) {
-  const auto* base = reinterpret_cast<const uint8_t*>(g_moduleBase);
-  if (!base) return 0;
-  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
-  if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-  const size_t imageSize = nt->OptionalHeader.SizeOfImage;
-  for (size_t offset = startOffset; offset + length <= imageSize; ++offset) {
-    bool matched = true;
-    for (size_t i = 0; i < length; ++i) {
-      if (mask[i] == 'x' && base[offset + i] != pattern[i]) { matched = false; break; }
-    }
-    if (matched) return reinterpret_cast<uintptr_t>(base + offset);
-  }
-  return 0;
-}
-
-void EmitRelJump(uint8_t* stub, size_t& position, uintptr_t target) {
-  stub[position++] = 0xE9;
-  const int32_t displacement = static_cast<int32_t>(target -
-      reinterpret_cast<uintptr_t>(stub + position + sizeof(int32_t)));
-  std::memcpy(stub + position, &displacement, sizeof(displacement));
-  position += sizeof(displacement);
-}
-
-void __cdecl PrepareRawAimAccelBypass() {
-  const bool useRawAim = GameIsForeground() && NativeAimActive();
-  InterlockedExchange(&g_skipNativeAimAccel, useRawAim ? 1 : 0);
-  if (useRawAim) {
-    if (g_mouseAimMode) *g_mouseAimMode = 1; // Classic=0, Modern=1.
-    if (InterlockedCompareExchange(&g_loggedAimAccelBypass, 1, 0) == 0)
-      LogLine("Diagnostic: raw aim acceleration bypass executed.");
-  }
-}
-
-bool InstallAimAccelBypassAt(uintptr_t site) {
-  auto* source = reinterpret_cast<const uint8_t*>(site);
-  uint8_t* stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE,
-                                                     PAGE_EXECUTE_READWRITE));
-  if (!stub) return false;
-  size_t n = 0;
-  stub[n++] = 0x9C; stub[n++] = 0x60; // pushfd; pushad
-  stub[n++] = 0xB8;
-  const uint32_t helper = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&PrepareRawAimAccelBypass));
-  std::memcpy(stub + n, &helper, 4); n += 4;
-  stub[n++] = 0xFF; stub[n++] = 0xD0; // call eax
-  stub[n++] = 0x61; stub[n++] = 0x9D; // popad; popfd
-  stub[n++] = 0x9C; // save original flags for the branch test
-  stub[n++] = 0x83; stub[n++] = 0x3D;
-  const uint32_t bypass = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_skipNativeAimAccel));
-  std::memcpy(stub + n, &bypass, 4); n += 4;
-  stub[n++] = 0x00; // cmp dword ptr [bypass], 0
-  stub[n++] = 0x74;
-  const size_t fallbackDisplacement = n++;
-  stub[n++] = 0x9D; // restore flags
-  stub[n++] = 0x50; // push eax
-  stub[n++] = 0xB8; stub[n++] = 1; stub[n++] = 0; stub[n++] = 0; stub[n++] = 0;
-  stub[n++] = 0x83; stub[n++] = 0xF8; stub[n++] = 0; // cmp eax,0 => ZF=0, CF=0
-  stub[n++] = 0x58; // pop eax (does not change flags)
-  EmitRelJump(stub, n, site + 7);
-  const size_t fallback = n;
-  stub[n++] = 0x9D;
-  std::memcpy(stub + n, source, 7); n += 7; // native cmp when not aiming with raw input
-  EmitRelJump(stub, n, site + 7);
-  stub[fallbackDisplacement] = static_cast<uint8_t>(fallback - (fallbackDisplacement + 1));
-
-  DWORD oldProtect = 0;
-  auto* patchSite = reinterpret_cast<uint8_t*>(site);
-  if (!VirtualProtect(patchSite, 7, PAGE_EXECUTE_READWRITE, &oldProtect)) return false;
-  patchSite[0] = 0xE9;
-  const int32_t jump = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stub) - (site + 5));
-  std::memcpy(patchSite + 1, &jump, 4);
-  patchSite[5] = 0x90; patchSite[6] = 0x90;
-  FlushInstructionCache(GetCurrentProcess(), patchSite, 7);
-  DWORD ignored = 0;
-  VirtualProtect(patchSite, 7, oldProtect, &ignored);
-  return true;
-}
-
-bool InstallAimAccelBypass() {
-  static const uint8_t pattern[] = {
-      0x83,0x3D,0,0,0,0,0,0x75,0,0x83,0x3D,0,0,0,0,0,0x75,0x0E,
-      0x85,0xC0,0x75,0,0xD9,0xEE,0xD9};
-  static const char mask[] = "xx?????x?xx????xxxxxx?xxx";
-  const uintptr_t first = FindImagePattern(pattern, mask, sizeof(pattern));
-  if (!first) return false;
-  const size_t secondStart = static_cast<size_t>(first - g_moduleBase + 1);
-  const uintptr_t second = FindImagePattern(pattern, mask, sizeof(pattern), secondStart);
-  if (!second) return false;
-  return InstallAimAccelBypassAt(first) && InstallAimAccelBypassAt(second);
-}
-
-void FindAimModePointer() {
-  static const uint8_t pattern[] = {0x80,0x3D,0,0,0,0,0,0x0F,0xB6,0x05};
-  static const char mask[] = "xx?????xxx";
-  const uintptr_t site = FindImagePattern(pattern, mask, sizeof(pattern));
-  if (site) g_mouseAimMode = reinterpret_cast<volatile uint8_t*>(
-      *reinterpret_cast<const uint32_t*>(site + 2));
-}
-
-LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM message, LPARAM data) {
-  if (code == HC_ACTION && message == WM_MOUSEMOVE && data) {
-    const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
-    if (g_menuOpen.load()) {
-      g_haveMousePoint = false;
-      InterlockedExchange(&g_mouseDx, 0);
-      InterlockedExchange(&g_mouseDy, 0);
-      return CallNextHookEx(g_mouseHook, code, message, data);
-    }
-    const bool foreground = GameIsForeground();
-    const uint64_t actions = foreground ? HeldActions() : 0;
-    auto playerSlot = reinterpret_cast<uint8_t* volatile*>(AtVa(kPlayerPtrVa));
-    uint8_t* player = foreground && playerSlot ? *playerSlot : nullptr;
-    const bool aimState = player && player[0xFC] == 0 &&
-                          (player[0xFD] == 6 || player[0xFD] == 11);
-    // Knife-ready is a latched game state: the initiating key may no longer
-    // be held once r1 has entered 11, but mouse aim must stay active.
-  const bool aimInput = (actions & (kAim | kKnife)) != 0 || aimState;
-  const bool orbit = !aimInput && g_cameraEnabled.load() && foreground;
-  if (!orbit) {
-      g_haveMousePoint = false;
-      return CallNextHookEx(g_mouseHook, code, message, data);
-    }
-    if ((mouse->flags & LLMHF_INJECTED) != 0) {
-      g_haveMousePoint = false;
-      return 1;  // the synthetic recenter event must not reach the game
-    }
-    HWND window = FindGameWindow();
-    if (!window) {
-      g_haveMousePoint = false;
-      return CallNextHookEx(g_mouseHook, code, message, data);
-    }
-    POINT center{0, 0};
-    RECT client{};
-    if (!GetClientRect(window, &client)) return CallNextHookEx(g_mouseHook, code, message, data);
-    center.x = (client.right - client.left) / 2;
-    center.y = (client.bottom - client.top) / 2;
-    ClientToScreen(window, &center);
-    if (!g_haveMousePoint) {
-      g_lastMouseX = center.x;
-      g_lastMouseY = center.y;
-      g_haveMousePoint = true;
-    }
-    const LONG dx = mouse->pt.x - g_lastMouseX;
-    const LONG dy = mouse->pt.y - g_lastMouseY;
-    if (std::abs(dx) < 300 && std::abs(dy) < 300) {
-      InterlockedExchangeAdd(&g_mouseDx, dx);
-      InterlockedExchangeAdd(&g_mouseDy, dy);
-    }
-    g_lastMouseX = center.x;
-    g_lastMouseY = center.y;
-    if (mouse->pt.x != center.x || mouse->pt.y != center.y) SetCursorPos(center.x, center.y);
-    // Consume only free-camera orbit input; aim input passes to the game.
-    return 1;
-  }
-  return CallNextHookEx(g_mouseHook, code, message, data);
-}
-
 void EnsureSettingsCursorVisible() {
   CURSORINFO info{};
   info.cbSize = sizeof(info);
@@ -350,9 +180,6 @@ void EnsureSettingsCursorVisible() {
 
 void OpenSettingsWindow(HWND window) {
   g_menuOpen.store(true);
-  g_haveMousePoint = false;
-  InterlockedExchange(&g_mouseDx, 0);
-  InterlockedExchange(&g_mouseDy, 0);
   ClipCursor(nullptr);
   EnsureSettingsCursorVisible();
   ShowWindow(window, SW_SHOWNORMAL);
@@ -388,7 +215,7 @@ void CreateSettingsControls(HWND window) {
   CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 350, 43, 70, 20, window, reinterpret_cast<HMENU>(kAimSpeedId + 1000), g_self, nullptr);
   SetTrackbarLabel(window, kAimSpeedId, L"%d", static_cast<int>(g_aimSpeed.load()));
 
-  CreateWindowExW(0, L"STATIC", L"Mouse camera sensitivity", WS_CHILD | WS_VISIBLE, 18, 78, 280, 20, window, nullptr, g_self, nullptr);
+  CreateWindowExW(0, L"STATIC", L"Free camera sensitivity (AIM/KNIFE stays original)", WS_CHILD | WS_VISIBLE, 18, 78, 360, 20, window, nullptr, g_self, nullptr);
   HWND sensitivity = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_HORZ,
                                      18, 100, 330, 36, window, reinterpret_cast<HMENU>(kSensitivityId), g_self, nullptr);
   SendMessageW(sensitivity, TBM_SETRANGE, TRUE, MAKELONG(1, 20));
@@ -397,25 +224,16 @@ void CreateSettingsControls(HWND window) {
   CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 350, 107, 70, 20, window, reinterpret_cast<HMENU>(kSensitivityId + 1000), g_self, nullptr);
   SetTrackbarLabel(window, kSensitivityId, L"%d", g_mouseSensitivity.load());
 
-  CreateWindowExW(0, L"STATIC", L"Vertical camera limit (up / down)", WS_CHILD | WS_VISIBLE, 18, 142, 300, 20, window, nullptr, g_self, nullptr);
-  HWND pitchLimit = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_AUTOTICKS | TBS_HORZ,
-                                    18, 164, 330, 36, window, reinterpret_cast<HMENU>(kPitchLimitId), g_self, nullptr);
-  SendMessageW(pitchLimit, TBM_SETRANGE, TRUE, MAKELONG(5, 45));
-  SendMessageW(pitchLimit, TBM_SETTICFREQ, 5, 0);
-  SendMessageW(pitchLimit, TBM_SETPOS, TRUE, g_pitchLimitDegrees.load());
-  CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 350, 171, 70, 20, window, reinterpret_cast<HMENU>(kPitchLimitId + 1000), g_self, nullptr);
-  SetTrackbarLabel(window, kPitchLimitId, L"%d deg", g_pitchLimitDegrees.load());
-
-  HWND camera = CreateWindowExW(0, L"BUTTON", L"TPS mouse camera", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                18, 207, 300, 24, window, reinterpret_cast<HMENU>(kCameraCheckId), g_self, nullptr);
+  HWND camera = CreateWindowExW(0, L"BUTTON", L"Linear free mouse camera (original pivot)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                18, 152, 360, 24, window, reinterpret_cast<HMENU>(kCameraCheckId), g_self, nullptr);
   HWND tps = CreateWindowExW(0, L"BUTTON", L"Camera-relative TPS movement", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                             18, 235, 340, 24, window, reinterpret_cast<HMENU>(kTpsMoveCheckId), g_self, nullptr);
+                             18, 180, 340, 24, window, reinterpret_cast<HMENU>(kTpsMoveCheckId), g_self, nullptr);
   HWND aim = CreateWindowExW(0, L"BUTTON", L"Walk while aiming / holding knife", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                             18, 263, 340, 24, window, reinterpret_cast<HMENU>(kAimWalkCheckId), g_self, nullptr);
+                             18, 208, 340, 24, window, reinterpret_cast<HMENU>(kAimWalkCheckId), g_self, nullptr);
   SendMessageW(camera, BM_SETCHECK, g_cameraEnabled.load() ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(tps, BM_SETCHECK, g_tpsMovementEnabled.load() ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(aim, BM_SETCHECK, g_aimWalkEnabled.load() ? BST_CHECKED : BST_UNCHECKED, 0);
-  CreateWindowExW(0, L"STATIC", L"F1 or Esc: close  |  Cursor unlocked; gameplay input paused", WS_CHILD | WS_VISIBLE, 18, 297, 410, 20, window, nullptr, g_self, nullptr);
+  CreateWindowExW(0, L"STATIC", L"F1 or Esc: close  |  AIM/KNIFE use original game camera", WS_CHILD | WS_VISIBLE, 18, 244, 420, 20, window, nullptr, g_self, nullptr);
 }
 
 LRESULT CALLBACK SettingsWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -441,10 +259,8 @@ LRESULT CALLBACK SettingsWndProc(HWND window, UINT message, WPARAM wParam, LPARA
       const int id = GetDlgCtrlID(slider);
       if (id == kAimSpeedId) g_aimSpeed.store(static_cast<float>(SendMessageW(slider, TBM_GETPOS, 0, 0)));
       if (id == kSensitivityId) g_mouseSensitivity.store(static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0)));
-      if (id == kPitchLimitId) g_pitchLimitDegrees.store(static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0)));
       if (id == kAimSpeedId) SetTrackbarLabel(window, id, L"%d", static_cast<int>(g_aimSpeed.load()));
       if (id == kSensitivityId) SetTrackbarLabel(window, id, L"%d", g_mouseSensitivity.load());
-      if (id == kPitchLimitId) SetTrackbarLabel(window, id, L"%d deg", g_pitchLimitDegrees.load());
       SaveSettings();
       return 0;
     }
@@ -484,11 +300,8 @@ DWORD WINAPI SettingsThread(void*) {
   g_settingsWindow.store(window);
   ShowWindow(window, SW_HIDE);
   g_gameWindow.store(FindGameWindow());
-  g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, g_self, 0);
-  if (!g_mouseHook) LogLine("Could not install mouse hook for TPS camera.");
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-  if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
   return 0;
 }
 
@@ -598,30 +411,6 @@ void __cdecl DispatchHook(uint8_t* player) {
     player[0xFD] = 0;
     player[0xFE] = 0;
   }
-  const bool activeAimState = player && player[0xFC] == 0 &&
-      (player[0xFD] == 6 || player[0xFD] == 11);
-  const bool aimAction = (held & (kAim | kKnife)) != 0 || activeAimState;
-  if (isLeon) {
-    if (aimAction && !g_previousAimAction) {
-      g_haveMousePoint = false;
-      InterlockedExchange(&g_mouseDx, 0);
-      InterlockedExchange(&g_mouseDy, 0);
-      // Snap once to the free TPS camera heading when AIM/KNIFE starts. Do
-      // not keep feeding the aim-camera yaw back into Leon every frame: the
-      // native aim camera is relative to Leon, so that creates a yaw feedback
-      // loop and spins him continuously. Defer the write until after the
-      // native player dispatcher, which otherwise overwrites the new heading.
-      const float cameraYaw = g_viewYaw.load();
-      if (std::isfinite(cameraYaw)) {
-        g_aimTurnTargetYaw = WrapAngle(cameraYaw);
-        g_pendingAimYawSnap = true;
-      }
-    }
-    if (!aimAction) {
-      g_pendingAimYawSnap = false;
-    }
-    g_previousAimAction = aimAction;
-  }
   const float dt = FrameSeconds();
   ApplyTpsInput(player, held, isLeon, dt);
   if (isLeon) ApplyAimWalk(player, dt);
@@ -629,111 +418,221 @@ void __cdecl DispatchHook(uint8_t* player) {
     player[0xFD] = 0;
     player[0xFE] = 0;
   }
-  if (isLeon && aimAction && g_pendingAimYawSnap) {
-    *reinterpret_cast<float*>(player + 0xA4) = g_aimTurnTargetYaw;
-    g_pendingAimYawSnap = false;
-  }
 }
 
-void RotateAroundPlayer(float* point, const float* pivot, float yaw) {
-  const float x = point[0] - pivot[0], z = point[2] - pivot[2];
-  const float cy = std::cos(yaw), sy = std::sin(yaw);
-  point[0] = pivot[0] + x * cy + z * sy;
-  point[2] = pivot[2] + z * cy - x * sy;
+// Non-AIM free camera runs AFTER CameraManager::Update (0x6F6EF0) returns.
+// Native mode/blend/smoother state is never touched, so AIM/KNIFE/cutscenes are
+// 100% bit-exact vanilla whenever IsFreeCameraActive is false.
+// Returns 0 when free camera should apply, otherwise a reason code for logging.
+int FreeCamBlockReason(const uint8_t* player, const uint8_t* mgr, const uint8_t* globalWk) {
+  if (!g_cameraEnabled.load()) return 1;
+  if (g_menuOpen.load()) return 2;
+  if (!GameIsForeground()) return 3;
+  auto playerSlot = reinterpret_cast<uint8_t* volatile*>(AtVa(kPlayerPtrVa));
+  if (!player || !playerSlot || player != *playerSlot) return 4;
+  if (player[0xFC] != 0) return 5;                       // r2 must be normal (0)
+  if (player[0xFD] > 5) return 6;                        // r1: 6=AIM, 11=knife aimed, etc.
+  if ((HeldActions() & (kAim | kKnife)) != 0) return 7;  // AIM/knife binding held
+  const unsigned camMode = mgr[0x34];                    // CameraManager+0x34 mode
+  if (camMode == 1 || camMode == 2 || camMode >= 11) return 8; // fixed/scripted camera modes
+  if ((globalWk && (*reinterpret_cast<const volatile uint32_t*>(globalWk + 0x501C) & 0x40000)) ||
+      ((*reinterpret_cast<const volatile uint8_t*>(mgr + 0x28) & 1) == 0) ||
+      (globalWk && (*reinterpret_cast<const volatile uint32_t*>(globalWk + 0x170) & 0x40000000))) return 9;
+  auto overridePtr = reinterpret_cast<volatile uint32_t*>(AtVa(kCamOverrideVa));
+  if (*overridePtr != 0 && (mgr[0x30] & 0x40) == 0) return 10;
+  return 0;
 }
 
-void PitchAroundLeon(float* point, const float* pivot, float pitch, float yaw) {
-  // Pitch around the camera's local right axis, not world X; world-X rotation
-  // makes the vertical arc turn into a roll/circle as yaw changes.
-  const float axisX = std::cos(yaw), axisZ = -std::sin(yaw);
-  const float x = point[0] - pivot[0], y = point[1] - pivot[1], z = point[2] - pivot[2];
-  const float c = std::cos(pitch), s = std::sin(pitch);
-  const float dot = axisX * x + axisZ * z;
-  const float crossX = -axisZ * y, crossY = axisZ * x - axisX * z, crossZ = axisX * y;
-  point[0] = pivot[0] + x * c + crossX * s + axisX * dot * (1.0f - c);
-  point[1] = pivot[1] + y * c + crossY * s;
-  point[2] = pivot[2] + z * c + crossZ * s + axisZ * dot * (1.0f - c);
+bool ReadRawMouseDelta(float& dx, float& dy) {
+  // Input manager singleton [0x122286C]; [manager+0] is the mouse wrapper (0x80 bytes)
+  // whose +0x00/+0x04 floats are raw signed DirectInput DIMOUSESTATE lX/lY written
+  // by the game poll 0x6A6D10, before sensitivity curve, deadzone, or +-127 clamp.
+  auto managerSlot = reinterpret_cast<uint8_t* volatile*>(AtVa(kInputManagerPtrVa));
+  if (!managerSlot) return false;
+  uint8_t* manager = *managerSlot;
+  if (!manager) return false;
+  uint8_t* mouseObj = *reinterpret_cast<uint8_t**>(manager);
+  if (!mouseObj) return false;
+  const float rx = *reinterpret_cast<volatile float*>(mouseObj + 0x00);
+  const float ry = *reinterpret_cast<volatile float*>(mouseObj + 0x04);
+  if (!std::isfinite(rx) || !std::isfinite(ry) || std::fabs(rx) > 100000.0f || std::fabs(ry) > 100000.0f) return false;
+  dx = rx;
+  dy = ry;
+  return true;
 }
 
-void __cdecl LookAtHook(float* block) {
-  if (!block || block != reinterpret_cast<float*>(AtVa(kCameraVa) + 0x60)) { g_lookAtOriginal(block); return; }
+bool InvertYEnabled() {
+  auto optSlot = reinterpret_cast<uint8_t* volatile*>(AtVa(kOptionsPtrVa));
+  if (!optSlot) return false;
+  uint8_t* opt = *optSlot;
+  if (!opt) return false;
+  return (*reinterpret_cast<volatile uint32_t*>(opt) & 0x80000000u) != 0;
+}
+
+void __fastcall CamUpdateHook(void* mgrPtr) {
+  // Always run native camera manager first (updates smoother, blend, view block, publish).
+  g_camUpdateOriginal(mgrPtr);
+  if (!mgrPtr || !g_lookAt) return;
+  auto globalSlot = reinterpret_cast<uint8_t* volatile*>(AtVa(kGlobalPtrVa));
+  uint8_t* globalWk = globalSlot ? *globalSlot : nullptr;
   auto playerSlot = reinterpret_cast<uint8_t* volatile*>(AtVa(kPlayerPtrVa));
   uint8_t* player = playerSlot ? *playerSlot : nullptr;
-  float* eye = block + 0x29;
-  float* target = block + 0x2C;
-  const float* pos = player ? reinterpret_cast<float*>(player + 0x94) : nullptr;
-  const uint8_t cameraMode = *reinterpret_cast<volatile uint8_t*>(AtVa(kCameraVa) + 0x34);
-  // AIM and knife use the game's own camera path. The plugin only owns the
-  // follow-camera orbit outside those actions.
-  const bool aimState = player && player[0xFC] == 0 &&
-                        (player[0xFD] == 6 || player[0xFD] == 11);
-  if (aimState) {
-    g_haveCameraYaw = false;
-    InterlockedExchange(&g_mouseDx, 0);
-    InterlockedExchange(&g_mouseDy, 0);
-    g_lookAtOriginal(block);
-    return;
-  }
-  if (!player || !pos || player[0xFC] != 0 || player[0xFD] > 11 ||
-      (player[0xFD] > 6 && player[0xFD] != 11) || cameraMode != 10) {
-    g_haveCameraYaw = false;
-    InterlockedExchange(&g_mouseDx, 0);
-    InterlockedExchange(&g_mouseDy, 0);
-    g_viewYaw.store(player ? *reinterpret_cast<float*>(player + 0xA4) : 0.0f);
-    g_haveViewYaw.store(player != nullptr);
-    g_lookAtOriginal(block);
-    return;
-  }
-  const float baseYaw = std::atan2(target[0] - eye[0], target[2] - eye[2]);
-  if (!std::isfinite(baseYaw)) { g_lookAtOriginal(block); return; }
+  uint8_t* mgr = static_cast<uint8_t*>(mgrPtr);
 
-  if (g_cameraEnabled.load()) {
-    if (!g_haveCameraYaw) { g_cameraYaw = baseYaw; g_haveCameraYaw = true; }
-    const LONG dx = std::clamp(InterlockedExchange(&g_mouseDx, 0), -80L, 80L);
-    const LONG dy = std::clamp(InterlockedExchange(&g_mouseDy, 0), -80L, 80L);
-    const float sensitivity = static_cast<float>(g_mouseSensitivity.load());
-    g_cameraYaw = WrapAngle(g_cameraYaw - static_cast<float>(dx) * sensitivity * 0.0004f);
-    const float kPitchLimit = static_cast<float>(g_pitchLimitDegrees.load()) * (kPi / 180.0f);
-    g_pitchOffset = std::clamp(g_pitchOffset + static_cast<float>(dy) * sensitivity * 0.0004f, -kPitchLimit, kPitchLimit);
-    const float yawDelta = WrapAngle(g_cameraYaw - baseYaw);
-    // Orbit both points around Leon. Use the native target height for the pitch
-    // pivot so vertical movement is centered on his torso, not the floor.
-    RotateAroundPlayer(eye, pos, yawDelta);
-    RotateAroundPlayer(target, pos, yawDelta);
-    const float pitchPivot[3] = {pos[0], target[1], pos[2]};
-    PitchAroundLeon(eye, pitchPivot, g_pitchOffset, g_cameraYaw);
-    PitchAroundLeon(target, pitchPivot, g_pitchOffset, g_cameraYaw);
-    g_lastOrbitYaw.store(g_cameraYaw);
-    g_haveLastOrbitYaw.store(true);
-    g_viewYaw.store(g_cameraYaw);
-    g_haveViewYaw.store(true);
-  } else {
-    g_cameraYaw = baseYaw;
-    g_pitchOffset = 0.0f;
-    g_haveCameraYaw = false;
-    g_viewYaw.store(baseYaw);
-    g_haveViewYaw.store(true);
+  static int lastReason = -1;
+  static int stateLogCount = 0;
+  const int reason = globalWk ? FreeCamBlockReason(player, mgr, globalWk) : 9;
+  if (reason != 0) {
+    g_freeCamInit = false;
+    g_haveViewYaw.store(false);
+    if (reason != lastReason && stateLogCount < 200) {
+      char line[220]{};
+      std::snprintf(line, sizeof(line),
+                    "FreeCam inactive (reason=%d): r1=%u r2=%u camMode=%u prevMode=%u sub=%u override=%p",
+                    reason,
+                    player ? static_cast<unsigned>(player[0xFD]) : 255u,
+                    player ? static_cast<unsigned>(player[0xFC]) : 255u,
+                    static_cast<unsigned>(mgr[0x34]), static_cast<unsigned>(mgr[0x37]),
+                    static_cast<unsigned>(mgr[0x35]),
+                    reinterpret_cast<void*>(*reinterpret_cast<volatile uint32_t*>(AtVa(kCamOverrideVa))));
+      LogLine(line);
+      ++stateLogCount;
+    }
+    lastReason = reason;
+    return;
   }
-  g_lookAtOriginal(block);
+
+  lastReason = 0;
+  uint8_t* viewBlock = mgr + 0x60;  // mgr+0x60 = view block (0xF8 bytes); eye +0xA4, target +0xB0, roll +0xBC, FOV +0xC0
+  float* eye0 = reinterpret_cast<float*>(viewBlock + 0xA4);
+  float* tgt0 = reinterpret_cast<float*>(viewBlock + 0xB0);
+  float* pos94 = reinterpret_cast<float*>(player + 0x94);  // true Leon world position vector
+
+  for (int i = 0; i < 3; ++i) {
+    if (!std::isfinite(eye0[i]) || !std::isfinite(tgt0[i]) || !std::isfinite(pos94[i])) {
+      g_freeCamInit = false;
+      return;
+    }
+  }
+  const float dxT = tgt0[0] - eye0[0], dyT = tgt0[1] - eye0[1], dzT = tgt0[2] - eye0[2];
+  const float dist = std::sqrt(dxT * dxT + dyT * dyT + dzT * dzT);
+  // RE4 world units are ~1000 per meter; native TPS boom is ~1200-2500 units.
+  if (!std::isfinite(dist) || dist < 150.0f || dist > 20000.0f) {
+    g_freeCamInit = false;
+    return;
+  }
+
+  // Native mode-10 local target offset (preset-blended + smoothed by 0x59E130 into 0xC50AE8,
+  // then transformed by native matrix M via 0x972540 -> this+0xB0). Only refreshed when
+  // camMode == 10 so stale values from other camera modes are never used.
+  static float s_localTgt[3] = {0.0f, 1340.0f, 1480.0f};
+  if (mgr[0x34] == 10) {
+    const volatile float* lt = reinterpret_cast<const volatile float*>(AtVa(0xC50AE8));
+    const float lx = lt[0], ly = lt[1], lz = lt[2];
+    if (std::isfinite(lx) && std::isfinite(ly) && std::isfinite(lz) &&
+        std::fabs(lx) < 1500.0f && ly > 500.0f && ly < 4500.0f && lz > -500.0f && lz < 3500.0f) {
+      s_localTgt[0] = lx; s_localTgt[1] = ly; s_localTgt[2] = lz;
+    }
+  }
+
+  const float origYaw = std::atan2(dxT, dzT);
+  const float origPitch = std::asin(std::clamp(dyT / dist, -1.0f, 1.0f));
+  const bool wasInit = g_freeCamInit;
+  if (!wasInit) {
+    g_camYaw = WrapAngle(origYaw);
+    g_camPitch = origPitch;  // exact current camera pitch: zero snap when entering/exiting AIM
+    g_freeCamInit = true;
+    if (stateLogCount < 220) {
+      char line[320]{};
+      std::snprintf(line, sizeof(line),
+                    "FreeCam init: camMode=%u eye=(%.1f,%.1f,%.1f) tgt=(%.1f,%.1f,%.1f) pos94=(%.1f,%.1f,%.1f) localTgt=(%.1f,%.1f,%.1f) dist=%.1f yaw=%.2f pitch=%.2f",
+                    static_cast<unsigned>(mgr[0x34]),
+                    static_cast<double>(eye0[0]), static_cast<double>(eye0[1]), static_cast<double>(eye0[2]),
+                    static_cast<double>(tgt0[0]), static_cast<double>(tgt0[1]), static_cast<double>(tgt0[2]),
+                    static_cast<double>(pos94[0]), static_cast<double>(pos94[1]), static_cast<double>(pos94[2]),
+                    static_cast<double>(s_localTgt[0]), static_cast<double>(s_localTgt[1]), static_cast<double>(s_localTgt[2]),
+                    static_cast<double>(dist),
+                    static_cast<double>(g_camYaw * 180.0f / kPi), static_cast<double>(g_camPitch * 180.0f / kPi));
+      LogLine(line);
+      ++stateLogCount;
+    }
+  }
+
+  // Apply raw mouse delta at most once per game frame (counter at GLOBAL_WK+0x530C
+  // increments right after input poll, before camera tasks run).
+  const uint32_t frameNo = *reinterpret_cast<volatile uint32_t*>(globalWk + 0x530C);
+  if (frameNo != g_lastCamFrame) {
+    g_lastCamFrame = frameNo;
+    if (wasInit) {
+      float mdx = 0.0f, mdy = 0.0f;
+      if (ReadRawMouseDelta(mdx, mdy) && (mdx != 0.0f || mdy != 0.0f)) {
+        const float scaleRad = static_cast<float>(g_mouseSensitivity.load()) * kFreeDegPerCountAtSens1 * (kPi / 180.0f);
+        // mouse right (dx>0) turns view right -> yaw decreases (matches player+0xA4 convention)
+        g_camYaw = WrapAngle(g_camYaw - mdx * scaleRad);
+        float newPitch = g_camPitch - (InvertYEnabled() ? -1.0f : 1.0f) * mdy * scaleRad;
+        const float lim = static_cast<float>(g_pitchLimitDegrees.load()) * (kPi / 180.0f);
+        newPitch = std::clamp(newPitch, -lim, lim);
+        g_camPitch = newPitch;
+
+        static int mouseLogCount = 0;
+        static uint32_t lastMouseLogFrame = 0;
+        if (mouseLogCount < 18 || (mouseLogCount < 60 && frameNo - lastMouseLogFrame >= 600)) {
+          char line[200]{};
+          std::snprintf(line, sizeof(line), "FreeCam mouse: raw dx=%.0f dy=%.0f -> yaw=%.2f pitch=%.2f (dist=%.1f)",
+                        static_cast<double>(mdx), static_cast<double>(mdy),
+                        static_cast<double>(g_camYaw * 180.0f / kPi),
+                        static_cast<double>(g_camPitch * 180.0f / kPi), static_cast<double>(dist));
+          LogLine(line);
+          ++mouseLogCount;
+          lastMouseLogFrame = frameNo;
+        }
+      }
+    }
+  }
+
+  // Pivot directly above Leon's root at native pivot height; view direction is purely ours.
+  const float cosPitch = std::cos(g_camPitch);
+  const float fx = std::sin(g_camYaw) * cosPitch;
+  const float fy = std::sin(g_camPitch);
+  const float fz = std::cos(g_camYaw) * cosPitch;
+  const float newTx = pos94[0], newTy = pos94[1] + g_pivotHeightOffset, newTz = pos94[2];
+  const float newEx = newTx - fx * dist, newEy = newTy - fy * dist, newEz = newTz - fz * dist;
+
+  float* eyeOut = reinterpret_cast<float*>(viewBlock + 0xA4);
+  float* tgtOut = reinterpret_cast<float*>(viewBlock + 0xB0);
+  eyeOut[0] = newEx; eyeOut[1] = newEy; eyeOut[2] = newEz;
+  tgtOut[0] = newTx; tgtOut[1] = newTy; tgtOut[2] = newTz;
+  // Rebuild view matrix + basis from eye/target/native roll; leaves FOV (+0xC0) untouched.
+  g_lookAt(viewBlock);
+  // Publish to canonical gameplay/render view block (GLOBAL_WK+0x74) as well.
+  std::memcpy(globalWk + 0x74, viewBlock, 0xF8);
+
+  g_viewYaw.store(WrapAngle(g_camYaw));
+  g_haveViewYaw.store(true);
 }
 
 void Install() {
   g_moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
   if (!SupportedExe()) { LogLine("Refused to load: bio4.exe timestamp does not match supported Steam UHD build."); return; }
-  FindAimModePointer();
-  if (InstallAimAccelBypass()) LogLine("Vanilla aim enabled with Modern mouse mode and native acceleration bypass.");
-  else LogLine("Vanilla aim enabled; acceleration bypass unavailable.");
   LoadSettings();
+  g_lookAt = reinterpret_cast<LookAtFn>(AtVa(kLookAtVa));
   if (MH_Initialize() != MH_OK) { LogLine("MinHook initialization failed."); return; }
   void* dispatch = reinterpret_cast<void*>(AtVa(kDispatchVa));
   if (MH_CreateHook(dispatch, reinterpret_cast<void*>(&DispatchHook), reinterpret_cast<void**>(&g_dispatchOriginal)) != MH_OK ||
       MH_EnableHook(dispatch) != MH_OK) {
     LogLine("Could not install player movement hook."); MH_Uninitialize(); return;
   }
-  void* lookAt = reinterpret_cast<void*>(AtVa(kLookAtVa));
-  if (MH_CreateHook(lookAt, reinterpret_cast<void*>(&LookAtHook), reinterpret_cast<void**>(&g_lookAtOriginal)) != MH_OK ||
-      MH_EnableHook(lookAt) != MH_OK) {
-    LogLine("Mouse camera hook failed; movement is still enabled.");
+  void* camUpdate = reinterpret_cast<void*>(AtVa(kCamUpdateVa));
+  const bool camOk = MH_CreateHook(camUpdate, reinterpret_cast<void*>(&CamUpdateHook),
+                                   reinterpret_cast<void**>(&g_camUpdateOriginal)) == MH_OK &&
+                     MH_EnableHook(camUpdate) == MH_OK;
+  if (!camOk) LogLine("ERROR: Could not install CameraManager::Update hook (0x6F6EF0).");
+  else {
+    char line[200]{};
+    std::snprintf(line, sizeof(line),
+                  "CameraManager::Update hook installed (mouse-only linear non-AIM cam; vanilla AIM/KNIFE). Sens=%d PitchLimit=%d",
+                  g_mouseSensitivity.load(), g_pitchLimitDegrees.load());
+    LogLine(line);
   }
   CreateThread(nullptr, 0, SettingsThread, nullptr, 0, nullptr);
   LogLine("Hooks installed. F1 opens settings; AIM/KNIFE use the game's logical bindings.");
