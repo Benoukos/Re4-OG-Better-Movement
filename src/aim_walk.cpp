@@ -412,7 +412,37 @@ void __cdecl DispatchHook(uint8_t* player) {
     player[0xFE] = 0;
   }
   const float dt = FrameSeconds();
+  static int s_aimAlignFrames = 0;
+  static float s_aimAlignTarget = 0.0f;
+  if (isLeon && g_cameraEnabled.load() && g_lastCamFrame != 0 && std::isfinite(g_camYaw)) {
+    static uint8_t prevR1Aim = 0xFF;
+    const uint8_t r1 = player[0xFD];
+    const bool aimNow = (r1 == 6 || r1 == 11);
+    const bool aimPrev = (prevR1Aim == 6 || prevR1Aim == 11);
+    if (aimNow && !aimPrev) {
+      s_aimAlignTarget = WrapAngle(g_camYaw);
+      s_aimAlignFrames = 6; // short blend toward camera yaw on aim entry
+    }
+    if (!aimNow) s_aimAlignFrames = 0;
+    prevR1Aim = r1;
+  } else {
+    s_aimAlignFrames = 0;
+  }
   ApplyTpsInput(player, held, isLeon, dt);
+  if (isLeon && s_aimAlignFrames > 0 && g_cameraEnabled.load()) {
+    float* yaw = reinterpret_cast<float*>(player + 0xA4);
+    const float cur = *yaw;
+    if (std::isfinite(cur) && std::isfinite(s_aimAlignTarget)) {
+      float d = s_aimAlignTarget - cur;
+      while (d > kPi) d -= 2.0f * kPi;
+      while (d < -kPi) d += 2.0f * kPi;
+      const float step = std::clamp(d, -0.35f, 0.35f); // limit per-frame to avoid overturn
+      *yaw = WrapAngle(cur + step);
+      if (std::fabs(d) < 0.02f) s_aimAlignFrames = 0;
+    }
+    --s_aimAlignFrames;
+  }
+
   if (isLeon) ApplyAimWalk(player, dt);
   if (isLeon && player[0xFC] == 0 && player[0xFD] == 5) {
     player[0xFD] = 0;
@@ -484,7 +514,17 @@ void __fastcall CamUpdateHook(void* mgrPtr) {
   const int reason = globalWk ? FreeCamBlockReason(player, mgr, globalWk) : 9;
   if (reason != 0) {
     g_freeCamInit = false;
-    g_haveViewYaw.store(false);
+    // Keep native camera yaw available (for aim alignment) even when free cam is inactive.
+    float* neye = reinterpret_cast<float*>(mgr + 0x60 + 0xA4);
+    float* ntgt = reinterpret_cast<float*>(mgr + 0x60 + 0xB0);
+    const float ndx = ntgt[0] - neye[0], ndy = ntgt[1] - neye[1], ndz = ntgt[2] - neye[2];
+    const float nd = std::sqrt(ndx * ndx + ndy * ndy + ndz * ndz);
+    if (std::isfinite(nd) && nd > 1.0f) {
+      g_viewYaw.store(WrapAngle(std::atan2(ndx, ndz)));
+      g_haveViewYaw.store(true);
+    } else {
+      g_haveViewYaw.store(false);
+    }
     if (reason != lastReason && stateLogCount < 200) {
       char line[220]{};
       std::snprintf(line, sizeof(line),
