@@ -517,10 +517,17 @@ void __fastcall CamUpdateHook(void* mgrPtr) {
   const float dxT = tgt0[0] - eye0[0], dyT = tgt0[1] - eye0[1], dzT = tgt0[2] - eye0[2];
   const float dist = std::sqrt(dxT * dxT + dyT * dyT + dzT * dzT);
   // RE4 world units are ~1000 per meter; native TPS boom is ~1200-2500 units.
-  if (!std::isfinite(dist) || dist < 150.0f || dist > 20000.0f) {
+  if (!std::isfinite(dist) || dist <= 0.001f) {
     g_freeCamInit = false;
     return;
   }
+  static float s_boomDist = 2400.0f;
+  if (!g_freeCamInit) {
+    s_boomDist = std::clamp(dist, 1200.0f, 3200.0f);
+  }
+  // Keep boom stable. Do NOT follow native per-frame dist: native computes collision for its
+  // own (different) yaw, so during fast turns it can produce sudden short distances and pull
+  // the camera into the player.
 
   // Native mode-10 local target offset (preset-blended + smoothed by 0x59E130 into 0xC50AE8,
   // then transformed by native matrix M via 0x972540 -> this+0xB0). Only refreshed when
@@ -609,8 +616,8 @@ void __fastcall CamUpdateHook(void* mgrPtr) {
   const float newTy = pos94[1] + kPivotUp;
   const float newTz = pos94[2] + (sy) * kPivotSide + (cy) * kPivotFwd;
 
-  // Keep native boom distance (native already applies collision pullback this frame).
-  const float boom = dist;
+  // Use stabilized boom distance (native-dist target, damped) to avoid snap-in on fast turns.
+  const float boom = s_boomDist;
   const float newEx = newTx - fx * boom;
   const float newEy = newTy - fy * boom;
   const float newEz = newTz - fz * boom;
