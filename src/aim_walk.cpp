@@ -601,7 +601,7 @@ void __fastcall CamUpdateHook(void* mgrPtr) {
   // Never use Leon body yaw/matrix rotation and never use native camera yaw after init.
   // Offsets are in the camera-yaw horizontal frame (R = right, up = world up, fw_h = horizontal forward)
   // derived from native mode-10 settled samples: lateral ~+370 (right shoulder), up ~+1340, forward ~+1450.
-  // This keeps original pivot/boom feel and follows Leon while walking; no directional follow/turn.
+  // Up/forward offsets vary with pitch (native behavior): looking up raises pivot, looking down lowers it.
   const float cy = std::cos(g_camYaw);
   const float sy = std::sin(g_camYaw);
   const float cosPitch = std::cos(g_camPitch);
@@ -609,9 +609,11 @@ void __fastcall CamUpdateHook(void* mgrPtr) {
   const float fy = std::sin(g_camPitch);
   const float fz = cy * cosPitch;
 
+  const float pitchDeg = g_camPitch * (180.0f / kPi);
+  const float pitchRefDeg = -10.0f;
   const float kPivotSide = 370.0f;    // +right shoulder (native mode-10)
-  const float kPivotUp = 1340.0f;     // above Leon pos94
-  const float kPivotFwd = 1450.0f;    // in front of Leon pos94 along camera yaw
+  const float kPivotUp = 1340.0f + (pitchDeg - pitchRefDeg) * 21.5f;
+  const float kPivotFwd = 1450.0f + (pitchDeg - pitchRefDeg) * 8.7f;
   const float newTx = pos94[0] + (-cy) * kPivotSide + (sy) * kPivotFwd;
   const float newTy = pos94[1] + kPivotUp;
   const float newTz = pos94[2] + (sy) * kPivotSide + (cy) * kPivotFwd;
