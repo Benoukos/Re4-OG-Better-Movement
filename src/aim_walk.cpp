@@ -590,13 +590,30 @@ void __fastcall CamUpdateHook(void* mgrPtr) {
     }
   }
 
-  // Pivot directly above Leon's root at native pivot height; view direction is purely ours.
+  // Pivot follows Leon's true position (pos94) but orientation is OUR yaw/pitch only (mouse).
+  // Never use Leon body yaw/matrix rotation and never use native camera yaw after init.
+  // Offsets are in the camera-yaw horizontal frame (R = right, up = world up, fw_h = horizontal forward)
+  // derived from native mode-10 settled samples: lateral ~+370 (right shoulder), up ~+1340, forward ~+1450.
+  // This keeps original pivot/boom feel and follows Leon while walking; no directional follow/turn.
+  const float cy = std::cos(g_camYaw);
+  const float sy = std::sin(g_camYaw);
   const float cosPitch = std::cos(g_camPitch);
-  const float fx = std::sin(g_camYaw) * cosPitch;
+  const float fx = sy * cosPitch;
   const float fy = std::sin(g_camPitch);
-  const float fz = std::cos(g_camYaw) * cosPitch;
-  const float newTx = pos94[0], newTy = pos94[1] + g_pivotHeightOffset, newTz = pos94[2];
-  const float newEx = newTx - fx * dist, newEy = newTy - fy * dist, newEz = newTz - fz * dist;
+  const float fz = cy * cosPitch;
+
+  const float kPivotSide = 370.0f;    // +right shoulder (native mode-10)
+  const float kPivotUp = 1340.0f;     // above Leon pos94
+  const float kPivotFwd = 1450.0f;    // in front of Leon pos94 along camera yaw
+  const float newTx = pos94[0] + (-cy) * kPivotSide + (sy) * kPivotFwd;
+  const float newTy = pos94[1] + kPivotUp;
+  const float newTz = pos94[2] + (sy) * kPivotSide + (cy) * kPivotFwd;
+
+  // Keep native boom distance (native already applies collision pullback this frame).
+  const float boom = dist;
+  const float newEx = newTx - fx * boom;
+  const float newEy = newTy - fy * boom;
+  const float newEz = newTz - fz * boom;
 
   float* eyeOut = reinterpret_cast<float*>(viewBlock + 0xA4);
   float* tgtOut = reinterpret_cast<float*>(viewBlock + 0xB0);
